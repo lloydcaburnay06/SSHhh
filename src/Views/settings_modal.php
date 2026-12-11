@@ -47,7 +47,7 @@
                     <div class="form-grid-3" style="margin-top:10px;">
                         <div class="form-group">
                             <label for="prof_ssh_host">SSH Host / IP *</label>
-                            <input type="text" class="form-control" id="prof_ssh_host" required placeholder="145.79.25.231">
+                            <input type="text" class="form-control" id="prof_ssh_host" required placeholder="e.g. 203.0.113.10 or app.example.com">
                         </div>
                         <div class="form-group">
                             <label for="prof_ssh_port">Port *</label>
@@ -55,7 +55,7 @@
                         </div>
                         <div class="form-group">
                             <label for="prof_ssh_username">Username *</label>
-                            <input type="text" class="form-control" id="prof_ssh_username" required placeholder="u812193548">
+                            <input type="text" class="form-control" id="prof_ssh_username" required placeholder="e.g. deploy">
                         </div>
                     </div>
                     <div class="form-grid" style="margin-top:10px;">
