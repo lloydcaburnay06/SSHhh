@@ -75,15 +75,6 @@ function DashboardPage({ projects: initialProjects, ssh_profiles, events: initia
         }
     }, [toast]);
 
-    const refreshEvents = useCallback(async () => {
-        try {
-            const evRes = await api.listEvents({ limit: 30 });
-            if (evRes && evRes.items) setEvents(evRes.items);
-        } catch {
-            /* ignore */
-        }
-    }, []);
-
     useDataChanged(() => {
         refreshAll();
     });
@@ -369,7 +360,7 @@ function DashboardPage({ projects: initialProjects, ssh_profiles, events: initia
                 <DashboardAside events={events} onRefresh={refreshAll} onRunCommand={openCommandRun} />
             </div>
 
-            {cmdRun && <CommandRunModal request={cmdRun} projects={projects} onClose={() => setCmdRun(null)} onFinished={refreshEvents} />}
+            {cmdRun && <CommandRunModal request={cmdRun} projects={projects} onClose={() => setCmdRun(null)} onFinished={refreshAll} />}
         </main>
     );
 }

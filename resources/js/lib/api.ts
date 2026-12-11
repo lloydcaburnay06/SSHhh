@@ -4,7 +4,7 @@
  * carrying that message. 401/428 (signed out / not set up) reload the page so the
  * server can show the sign-in screen. Each function notes the pre-Laravel api.php action.
  */
-import type { DashboardStats, EventLog, EventQueryResult, ExecPacket, Project, ProjectCommand, SshProfile } from '@/types';
+import type { RemoteDirListing, RemoteFileContent, DashboardStats, EventLog, EventQueryResult, ExecPacket, Project, ProjectCommand, SshProfile, UserAccount } from '@/types';
 
 type Json = Record<string, unknown>;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -69,7 +69,9 @@ async function parse<T>(res: Response): Promise<T> {
     handleAuthStatus(res);
     const data = await res.json().catch(() => ({ ok: false, error: `Request failed with status ${res.status}` }));
     if (!res.ok || !data.ok) {
-        throw new Error(data.error || `Request failed with status ${res.status}`);
+        const err = new Error(data.error || `Request failed with status ${res.status}`) as Error & { status?: number };
+        err.status = res.status; // e.g. 409 = changed on the server / already exists
+        throw err;
     }
     return data as T;
 }
@@ -78,7 +80,7 @@ export async function get<T = Any>(path: string, params?: Record<string, string 
     return parse<T>(await fetch(url(path, params), { method: 'GET', headers: headers(false), credentials: 'same-origin' }));
 }
 
-export async function send<T = Any>(method: 'POST' | 'PUT' | 'DELETE', path: string, body: Json = {}): Promise<T> {
+export async function send<T = Any>(method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body: Json = {}): Promise<T> {
     return parse<T>(
         await fetch(url(path), { method, headers: headers(), credentials: 'same-origin', body: JSON.stringify(body) }),
     );
@@ -92,12 +94,13 @@ const del = <T = Any>(path: string, body: Json = {}) => send<T>('DELETE', path, 
  * Runs a command / pipeline and streams NDJSON packets to onPacket as they arrive.
  * Resolves with the final `complete` packet (or null). (legacy: execute with stream: true)
  */
-export async function streamExecute(projectId: number, payload: Json, onPacket?: (p: ExecPacket) => void): Promise<ExecPacket | null> {
+export async function streamExecute(projectId: number, payload: Json, onPacket?: (p: ExecPacket) => void, signal?: AbortSignal): Promise<ExecPacket | null> {
     const res = await fetch(url(`/api/projects/${projectId}/execute`), {
         method: 'POST',
         headers: headers(),
         credentials: 'same-origin',
         body: JSON.stringify({ ...payload, stream: true }),
+        signal,
     });
     handleAuthStatus(res);
 
@@ -160,6 +163,9 @@ export const api = {
     // Running
     execute: (id: number, payload: Json) => post<{ result: Any }>(`/api/projects/${id}/execute`, payload), // execute (non-streamed)
     streamExecute,
+    /** Reply / Ctrl+C / Ctrl+D / Stop for a command started with `interactive: true`. */
+    sendConsoleInput: (sessionId: string, action: 'send' | 'ctrl_c' | 'ctrl_d' | 'stop', text?: string) =>
+        post<{ ok: true }>(`/api/exec-sessions/${sessionId}/input`, { action, text }),
     testSsh: (data: Json) => post<{ result: Any; project: Project | null }>('/api/ssh/test', data), // test_ssh
     listRemoteDirs: (id: number, path?: string | null) => get<{ result: Any }>(`/api/projects/${id}/remote-dirs`, { path }), // list_remote_dirs
 
@@ -181,6 +187,26 @@ export const api = {
     remoteLogDownloadUrl: (id: number, file: string) => url(`/api/projects/${id}/logs/download`, { file }), // download_remote_log
     listReleases: (id: number) => get<{ result: Any }>(`/api/projects/${id}/releases`), // list_releases
     rollbackRelease: (id: number, targetRelease?: string | null) => post<{ result: Any }>(`/api/projects/${id}/rollback`, { target_release: targetRelease }), // rollback_release
+
+    // File manager (SFTP)
+    listFiles: (id: number, path: string) => get<{ result: RemoteDirListing }>(`/api/projects/${id}/files`, { path }),
+    readFile: (id: number, path: string) => get<{ result: RemoteFileContent }>(`/api/projects/${id}/files/content`, { path }),
+    saveFile: (id: number, path: string, content: string, hash: string, eol: 'lf' | 'crlf') =>
+        put<{ result: { path: string; hash: string; size: number; backup: string | null; message: string } }>(`/api/projects/${id}/files/content`, { path, content, hash, eol }),
+    createFile: (id: number, path: string, name: string, type: 'file' | 'folder') =>
+        post<{ result: { path: string; message: string } }>(`/api/projects/${id}/files`, { path, name, type }),
+    renameFile: (id: number, path: string, name: string) => send<{ result: { path: string; message: string } }>('PATCH', `/api/projects/${id}/files`, { path, name }),
+    deleteFile: (id: number, path: string, confirm = '') => del<{ result: { message: string; backup: string | null } }>(`/api/projects/${id}/files`, { path, confirm }),
+    fileDownloadUrl: (id: number, path: string) => url(`/api/projects/${id}/files/download`, { path }),
+    uploadFiles: async (id: number, path: string, files: File[], overwrite: boolean) => {
+        const form = new FormData();
+        form.append('path', path);
+        form.append('overwrite', overwrite ? '1' : '0');
+        files.forEach((f) => form.append('files[]', f, f.name));
+        return parse<{ result: { uploaded: string[]; message: string } }>(
+            await fetch(url(`/api/projects/${id}/files/upload`), { method: 'POST', headers: headers(false), credentials: 'same-origin', body: form }),
+        );
+    },
 
     // Health
     checkHealth: (data: { url?: string; project_id?: number }) => post<{ result: Any }>('/api/health/check', data), // check_health
@@ -215,6 +241,16 @@ export const api = {
     // Claude Code link per project
     getClaudeLink: (projectId: number) => get<{ result: Any }>(`/api/projects/${projectId}/claude-link`), // get_claude_link
     saveClaudeLink: (projectId: number, data: Json) => put<{ result: Any }>(`/api/projects/${projectId}/claude-link`, data), // save_claude_link
+
+    // Super admin: user accounts (spatie roles)
+    adminListUsers: () => get<{ users: UserAccount[] }>('/api/admin/users'),
+    adminCreateUser: (data: { name: string; email: string; role: string; password?: string }) =>
+        post<{ user: UserAccount; temporary_password: string; users: UserAccount[] }>('/api/admin/users', data),
+    adminUpdateUser: (id: number, data: { name: string; email: string; role: string; is_active: boolean }) =>
+        put<{ user: UserAccount; users: UserAccount[] }>(`/api/admin/users/${id}`, data),
+    adminDeleteUser: (id: number) => del<{ users: UserAccount[] }>(`/api/admin/users/${id}`),
+    adminResetPassword: (id: number) => post<{ temporary_password: string; users: UserAccount[] }>(`/api/admin/users/${id}/reset-password`),
+    adminResetTwoFactor: (id: number) => post<{ users: UserAccount[] }>(`/api/admin/users/${id}/reset-two-factor`),
 
     /** Webhook URL to paste into GitHub / GitLab / Bitbucket. */
     webhookUrl: (token: string) => url(`/webhook/${encodeURIComponent(token)}`),

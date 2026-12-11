@@ -33,7 +33,8 @@ export function useProjectEvents(projectId: number, initial: EventQueryResult | 
         const f = filtersRef.current;
         try {
             const res = await api.listEvents({ project_id: projectId, category: f.category, status: f.status, search: f.search, limit: 80 });
-            setEvents(res);
+            // Unchanged list: keep the same object so the log isn't redrawn
+            setEvents((prev) => (JSON.stringify(prev) === JSON.stringify(res) ? prev : res));
         } catch (err) {
             toast('Failed to refresh event logs: ' + (err as Error).message, 'error');
         }
