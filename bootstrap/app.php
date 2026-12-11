@@ -28,6 +28,12 @@ return Application::configure(basePath: dirname(__DIR__))
             'permission' => \Spatie\Permission\Middleware\PermissionMiddleware::class,
         ]);
 
+        // File contents from the editor must be saved exactly as typed (no trimming of the
+        // final newline or leading indentation)
+        $middleware->trimStrings(except: [
+            fn (Request $request) => $request->is('api/projects/*/files/content', 'api/exec-sessions/*/input'),
+        ]);
+
         // Token-authenticated endpoints called by Git hosts and the service worker
         $middleware->validateCsrfTokens(except: [
             'webhook',

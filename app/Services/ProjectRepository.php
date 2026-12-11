@@ -1233,6 +1233,30 @@ final class ProjectRepository
     /**
      * @return list<mixed> first column of a query that takes only :uid
      */
+    /**
+     * Puts a project first in its owner's list (the dashboard order), leaving the others in
+     * their order. Uses the project's own owner, so webhook runs work too.
+     */
+    public function moveToTop(int $projectId): void
+    {
+        $stmt = $this->pdo->prepare('SELECT `user_id`, `sort_order` FROM `projects` WHERE `id` = :id');
+        $stmt->execute([':id' => $projectId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return;
+        }
+
+        $stmt = $this->pdo->prepare('SELECT MIN(`sort_order`) AS m, SUM(`sort_order` = :so) AS ties FROM `projects` WHERE `user_id` = :uid');
+        $stmt->execute([':uid' => (int) $row['user_id'], ':so' => (int) $row['sort_order']]);
+        $agg = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ((int) $row['sort_order'] === (int) $agg['m'] && (int) $agg['ties'] === 1) {
+            return; // already first
+        }
+
+        $this->pdo->prepare('UPDATE `projects` SET `sort_order` = :so, `updated_at` = `updated_at` WHERE `id` = :id')
+            ->execute([':so' => (int) $agg['m'] - 1, ':id' => $projectId]);
+    }
+
     private function scopedColumn(string $sql): array
     {
         $stmt = $this->pdo->prepare($sql);

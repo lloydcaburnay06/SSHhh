@@ -6,6 +6,7 @@ export interface HeroActions {
     onToggleAppState: () => void;
     onPulse: () => void;
     onEnv: () => void;
+    onFiles: () => void;
     onRemoteLogs: () => void;
     onReleases: () => void;
     onDuplicate: () => void;
@@ -116,6 +117,10 @@ export function ProjectHero({
                 <button type="button" className="btn btn-secondary" id="envHeroBtn" title="Directly inspect & edit remote .env" disabled={isExecuting} onClick={actions.onEnv}>
                     <span>📝</span>
                     <span>.env</span>
+                </button>
+                <button type="button" className="btn btn-secondary" id="filesHeroBtn" title="Browse, edit, upload & manage files in the project folder (SFTP)" disabled={isExecuting} onClick={actions.onFiles}>
+                    <span>📁</span>
+                    <span>Files</span>
                 </button>
                 <button
                     type="button"

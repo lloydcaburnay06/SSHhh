@@ -5,7 +5,7 @@ import { type CommandPreset, CommandsPanel } from '@/components/project/commands
 import { EventLogPanel, useProjectEvents } from '@/components/project/event-log-panel';
 import { CONSOLE_READY_TEXT, LiveConsole } from '@/components/project/live-console';
 import { ProjectHero } from '@/components/project/project-hero';
-import { cloneCmd, type EditableCommand, newUid, type StepState, toPayload } from '@/components/project/types';
+import { cloneCmd, type EditableCommand, mergeCommands, newUid, type StepState, toPayload } from '@/components/project/types';
 import { useConfirm, useToast } from '@/components/feedback';
 import AppLayout from '@/layouts/app-layout';
 import { api, url } from '@/lib/api';
@@ -59,6 +59,13 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
     const [testingSsh, setTestingSsh] = useState(false);
 
     const [consoleText, setConsoleTextState] = useState<string | null>(null);
+    // Interactive run: the console accepts replies while sessionId is set
+    const [sessionId, setSessionId] = useState<string | null>(null);
+    const sessionRef = useRef<string | null>(null);
+    const streamAbort = useRef<AbortController | null>(null);
+    const leavingRef = useRef(false);
+    const confirmRef = useRef(confirm);
+    confirmRef.current = confirm;
     const consoleRef = useRef('');
     const [consoleStatus, setConsoleStatus] = useState<string | null>(null);
     const [timer, setTimer] = useState('');
@@ -74,6 +81,11 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
     const setProject = (p: Project) => {
         projectRef.current = p;
         setProjectState(p);
+    };
+
+    /** Skips the update (and the redraw) when the server sent back the same project. */
+    const setProjectIfChanged = (p: Project) => {
+        if (JSON.stringify(p) !== JSON.stringify(projectRef.current)) setProject(p);
     };
 
     const setCommands = (next: EditableCommand[] | ((prev: EditableCommand[]) => EditableCommand[])) => {
@@ -140,7 +152,7 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
             const res = await api.getLiveRun(projectRef.current.id);
             if (!res) return;
             if (res.project) {
-                setProject(res.project);
+                setProjectIfChanged(res.project);
                 syncAvailableProjectsState(res.project);
             }
             const ev = res.event;
@@ -194,6 +206,8 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
             liveAttachTimer.current = null;
             timerInterval.current = null;
             executingRef.current = false;
+            // Leaving the page ends an interactive command (the server stops it when the stream closes)
+            streamAbort.current?.abort();
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
@@ -213,18 +227,48 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
     // ----- unsaved-changes guard (browser unload + Inertia navigation) -----
 
     useEffect(() => {
+        const commandRunning = () => executingRef.current && sessionRef.current !== null;
         const onBeforeUnload = (e: BeforeUnloadEvent) => {
-            if (dirtyRef.current) {
+            if (dirtyRef.current || commandRunning()) {
                 e.preventDefault();
                 e.returnValue = '';
             }
         };
         window.addEventListener('beforeunload', onBeforeUnload);
         const offBefore = router.on('before', (event) => {
-            if (!dirtyRef.current || event.detail.visit.prefetch) return;
-            if (!window.confirm(UNSAVED_LEAVE_MESSAGE)) return false;
-            // Leaving: don't ask again when the page unloads
-            dirtyRef.current = false;
+            const visit = event.detail.visit;
+            if (visit.prefetch || leavingRef.current) return;
+            const running = commandRunning();
+            if (!dirtyRef.current && !running) return;
+            void (async () => {
+                const ok = await confirmRef.current({
+                    title: running ? 'Stop the running command?' : 'Discard unsaved changes?',
+                    message: running
+                        ? 'A command is still running in the console. Leaving this page <strong>stops it</strong>, like closing a terminal window.' +
+                          (dirtyRef.current ? '<br><br>Your unsaved command edits will also be lost.' : '')
+                        : escapeHtml(UNSAVED_LEAVE_MESSAGE),
+                    confirmText: running ? 'Stop & leave' : 'Leave page',
+                    confirmClass: 'btn-danger',
+                    cancelText: 'Stay here',
+                    icon: '⚠️',
+                    iconVariant: 'warning',
+                    focusCancel: true,
+                });
+                if (!ok) return;
+                // Leaving: don't ask again when the page unloads
+                leavingRef.current = true;
+                dirtyRef.current = false;
+                if (running && sessionRef.current) await api.sendConsoleInput(sessionRef.current, 'stop').catch(() => undefined);
+                router.visit(visit.url, {
+                    method: visit.method,
+                    data: visit.data,
+                    replace: visit.replace,
+                    preserveScroll: visit.preserveScroll,
+                    preserveState: visit.preserveState,
+                    headers: visit.headers,
+                });
+            })();
+            return false;
         });
         return () => {
             window.removeEventListener('beforeunload', onBeforeUnload);
@@ -246,7 +290,7 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
         setIsSaving(true);
         try {
             const res = await api.saveCommands(projectRef.current.id, toPayload(list));
-            setCommands((res.commands || []).map(cloneCmd));
+            setCommands((prev) => mergeCommands(prev, res.commands || []));
             if (res.project) {
                 setProject(res.project);
                 syncAvailableProjectsState(res.project);
@@ -324,14 +368,23 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
             step_index: stepIndex,
             adhoc_command: adhocCommand,
             commands: needsSync ? toPayload(list) : undefined,
+            // Run in a terminal so the console can answer prompts (yes/no, passwords…)
+            interactive: true,
         };
 
         const targetIndex = (pkt: ExecPacket): number | null | undefined =>
             mode === 'deploy_all' ? enabledIndices[(Number(pkt.step_number) || 1) - 1] : stepIndex;
 
         try {
+            const ctrl = new AbortController();
+            streamAbort.current = ctrl;
             const finalPacket = await api.streamExecute(proj.id, payload, (pkt) => {
                 switch (pkt.type) {
+                    case 'session':
+                        sessionRef.current = String(pkt.session_id);
+                        setSessionId(sessionRef.current);
+                        break;
+
                     case 'init':
                     case 'connected':
                     case 'aborted':
@@ -370,27 +423,33 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
                         appendConsole('\n[' + String(pkt.status).toUpperCase() + '] ' + String(pkt.title) + '\n');
                         break;
                 }
-            });
+            }, ctrl.signal);
 
             if (finalPacket) {
                 const fin = finalPacket as ExecPacket & { project?: Project; commands?: ProjectCommand[]; duration_ms?: number; status: string; title: string };
-                if (fin.project) setProject(fin.project);
-                if (Array.isArray(fin.commands)) setCommands(fin.commands.map(cloneCmd));
+                // Only the console shows the result; the rest of the page just picks up new values
+                // (last run times, app status) without redrawing
+                if (fin.project) setProjectIfChanged(fin.project);
+                if (Array.isArray(fin.commands)) setCommands((prev) => mergeCommands(prev, fin.commands!));
                 if (needsSync) setDirty(false);
                 stopTimer(fin.duration_ms ?? null);
                 setExecutionLock(false, fin.status);
-                toast(fin.title, fin.status === 'success' ? 'success' : 'error');
+                if (fin.status !== 'success') toast(fin.title, 'error');
             } else {
                 stopTimer();
                 setExecutionLock(false, 'info');
             }
         } catch (err) {
+            if ((err as Error).name === 'AbortError') return; // left the page
             stopTimer();
             appendConsole('\n[ERROR] ' + (err as Error).message + '\n');
             setExecutionLock(false, 'failed');
             toast((err as Error).message, 'error');
         } finally {
-            await loadEvents();
+            sessionRef.current = null;
+            setSessionId(null);
+            streamAbort.current = null;
+            if (!leavingRef.current) await loadEvents();
         }
     };
 
@@ -531,6 +590,9 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
         },
         onEnv: () => {
             if (!executingRef.current) modals.openRemoteEnvModal(project);
+        },
+        onFiles: () => {
+            if (!executingRef.current) modals.openFileManagerModal(project);
         },
         onRemoteLogs: () => {
             if (!executingRef.current) modals.openRemoteLogsModal(project);
@@ -726,6 +788,8 @@ function ProjectView({ project: initialProject, commands: initialCommands, all_p
                     panelRef={terminalPanelRef}
                     onCopy={() => void onCopyConsole()}
                     onClear={onClearConsole}
+                    sessionId={sessionId}
+                    running={isExecuting}
                 />
             </div>
         </main>

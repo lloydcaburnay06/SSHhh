@@ -78,6 +78,9 @@ Route::middleware('unlocked')->group(function () {
     Route::get('/projects/{project}', [PageController::class, 'project'])->whereNumber('project')->name('projects.show');
 
     Route::prefix('api')->name('api.')->group(function () {
+        // Replies typed into the console of a running command
+        Route::post('exec-sessions/{session}/input', [Api\ExecutionController::class, 'input'])->where('session', '[A-Za-z0-9]{32}')->middleware('throttle:120,1');
+
         // Projects
         Route::get('projects', [Api\ProjectController::class, 'index']);
         Route::post('projects', [Api\ProjectController::class, 'store']);
@@ -109,6 +112,16 @@ Route::middleware('unlocked')->group(function () {
             Route::get('logs/download', [Api\RemoteController::class, 'downloadLog']);
             Route::delete('logs', [Api\RemoteController::class, 'clearLog']);
             Route::post('logs/claude', [Api\RemoteController::class, 'sendLogToClaude']);
+
+            // File manager (SFTP, jailed to the project folder)
+            Route::get('files', [Api\FileController::class, 'index']);
+            Route::get('files/content', [Api\FileController::class, 'show']);
+            Route::put('files/content', [Api\FileController::class, 'save']);
+            Route::get('files/download', [Api\FileController::class, 'download']);
+            Route::post('files/upload', [Api\FileController::class, 'upload']);
+            Route::post('files', [Api\FileController::class, 'create']);
+            Route::patch('files', [Api\FileController::class, 'rename']);
+            Route::delete('files', [Api\FileController::class, 'destroy']);
             Route::get('releases', [Api\RemoteController::class, 'releases']);
             Route::post('rollback', [Api\RemoteController::class, 'rollback']);
 

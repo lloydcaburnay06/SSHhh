@@ -174,3 +174,32 @@ export interface SharedProps {
     errors: Record<string, string>;
     [key: string]: unknown;
 }
+
+/** File manager (SFTP) — one item in a folder of the project on its server. */
+export interface RemoteFileEntry {
+    name: string;
+    /** Path relative to the project folder. */
+    path: string;
+    type: 'dir' | 'file' | 'link' | 'other';
+    size: number | null;
+    mtime: number | null;
+    perms: string | null;
+}
+
+export interface RemoteDirListing {
+    path: string;
+    root: string;
+    entries: RemoteFileEntry[];
+    truncated: boolean;
+}
+
+export interface RemoteFileContent {
+    path: string;
+    content: string;
+    hash: string;
+    size: number;
+    mtime: number | null;
+    eol: string;
+    editable: boolean;
+    reason: string | null;
+}

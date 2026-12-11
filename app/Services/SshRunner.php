@@ -6,12 +6,17 @@ namespace App\Services;
 
 use InvalidArgumentException;
 use phpseclib3\Crypt\PublicKeyLoader;
+use phpseclib3\Net\SFTP;
 use phpseclib3\Net\SSH2;
+use App\Support\ExecSession;
 use RuntimeException;
 use Throwable;
 
 final class SshRunner
 {
+    /** @var array{session: string, heartbeat: callable, cursor: int, stopped: string|null}|null */
+    private ?array $interactive = null;
+
     public function __construct(
         private ProjectRepository $projects,
         private EventLogger $logger,
@@ -253,10 +258,16 @@ final class SshRunner
         ?string $adhocCommand = null,
         ?callable $emit = null,
         ?string $customDirectory = null,
-        string $trigger = 'manual'
+        string $trigger = 'manual',
+        ?array $interactive = null
     ): array {
         @set_time_limit(0);
         @ignore_user_abort(true);
+
+        // Interactive run from the browser console: commands get a terminal, replies typed in the
+        // browser reach them, and the run ends when the person presses Stop or leaves the page.
+        // ['session' => ExecSession id, 'heartbeat' => callable(): bool (false = browser gone)]
+        $this->interactive = $interactive === null ? null : $interactive + ['cursor' => 0, 'stopped' => null];
 
         $send = static function (array $payload) use ($emit): void {
             if ($emit !== null) {
@@ -354,6 +365,7 @@ final class SshRunner
         try {
             return $this->runSteps($projectId, $mode, $project, $bundle, $projectName, $remotePath, $branch, $env, $target, $stepsToRun, $category, $eventType, $initialTitle, $commandSummary, $send, $trigger);
         } finally {
+            $this->interactive = null;
             if ($holdsLock) {
                 $this->projects->releaseDeployLock($projectId);
             }
@@ -406,6 +418,13 @@ final class SshRunner
 
         if ($mode === 'deploy_all') {
             $this->projects->updateProjectDeployStatus($projectId, 'running', null);
+        }
+
+        // The project that ran a command most recently goes first on the dashboard
+        try {
+            $this->projects->moveToTop($projectId);
+        } catch (Throwable) {
+            // Ordering must never stop a run
         }
 
         $totalSteps = count($stepsToRun);
@@ -526,7 +545,7 @@ final class SshRunner
 
                 $stepOutput = '';
                 $lastFlushAt = microtime(true);
-                $execResult = $ssh->exec($wrappedCommand, static function (string $chunk) use (&$stepOutput, &$lastFlushAt, $send, $stepNum, $redact, $flushLive): void {
+                $onChunk = static function (string $chunk) use (&$stepOutput, &$lastFlushAt, $send, $stepNum, $redact, $flushLive): void {
                     $safeChunk = $redact($chunk);
                     $stepOutput .= $safeChunk;
                     $send([
@@ -539,11 +558,33 @@ final class SshRunner
                         $lastFlushAt = $now;
                         $flushLive($stepOutput);
                     }
-                });
+                };
+
+                $stoppedBy = null;
+                if ($this->interactive !== null) {
+                    $run = $this->execInteractive($ssh, $wrappedCommand, $onChunk, (int) $project['command_timeout']);
+                    $execResult = true;
+                    $timedOut = false;
+                    $rawExit = $run['exit'];
+                    $stoppedBy = $run['stopped'];
+                    // Progress bars redraw a line with \r; keep only the final state in the log
+                    $stepOutput = self::collapseCarriageReturns($stepOutput);
+                } else {
+                    $execResult = $ssh->exec($wrappedCommand, $onChunk);
+                    $timedOut = $ssh->isTimeout();
+                    $rawExit = $ssh->getExitStatus();
+                }
 
                 $stepDurationMs = (int) round((hrtime(true) - $stepStart) / 1_000_000);
-                $timedOut = $ssh->isTimeout();
-                $rawExit = $ssh->getExitStatus();
+                if ($stoppedBy !== null) {
+                    $notice = $stoppedBy === 'disconnected'
+                        ? "\n[STOPPED] The browser left the page, so the command was stopped."
+                        : "\n[STOPPED] Stopped from the console.";
+                    $stepOutput .= $notice;
+                    $send(['type' => 'chunk', 'step_number' => $stepNum, 'data' => $notice . "\n"]);
+                    // A stop always ends the whole run, whatever the step's stop-on-error setting
+                    $step['stop_on_error'] = true;
+                }
 
                 if ($timedOut) {
                     $exitCode = 124;
@@ -738,9 +779,11 @@ final class SshRunner
         string $privateKey,
         string $passphrase,
         int $timeout,
-        string $expectedFingerprint = ''
+        string $expectedFingerprint = '',
+        bool $sftp = false
     ): array {
-        $ssh = new SSH2($host, $port, $timeout);
+        // SFTP extends SSH2, so the host-key pinning and login below apply to file access too
+        $ssh = $sftp ? new SFTP($host, $port, $timeout) : new SSH2($host, $port, $timeout);
 
         $hostKeyRaw = $ssh->getServerPublicHostKey();
         if ($hostKeyRaw === false) {
@@ -785,6 +828,124 @@ final class SshRunner
             'fingerprint'   => $fingerprint,
             'server_banner' => $banner,
         ];
+    }
+
+    /**
+     * Runs one step inside a terminal (PTY) so prompts work, passing on what the person types in
+     * the browser console. No time limit while the browser is connected: it ends when the
+     * command exits, when Stop is pressed, or when the browser goes away.
+     *
+     * @param callable(string): void $onChunk
+     * @return array{exit: int, stopped: string|null}
+     */
+    private function execInteractive(SSH2 $ssh, string $command, callable $onChunk, int $restoreTimeout): array
+    {
+        $ctx = &$this->interactive;
+        $ssh->setWindowColumns(160);
+        $ssh->setWindowRows(40);
+        $ssh->enablePTY();
+        $ssh->setTimeout(max(10, min(60, $restoreTimeout)));
+
+        // Pagers (git log, systemctl…) would wait for a keypress nobody sees
+        $command = "export PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER= MANPAGER=cat\n" . $command;
+
+        if ($ssh->exec($command) === false) {
+            $ssh->disablePTY();
+            $ssh->setTimeout($restoreTimeout);
+            return ['exit' => 255, 'stopped' => null];
+        }
+
+        $ssh->setTimeout(0.25);
+        $carry = '';
+        $stopAt = null;
+        $lastBeat = microtime(true);
+        $emit = static function (string $data) use (&$carry, $onChunk): void {
+            // The terminal sends \r\n line breaks; hold a trailing \r until the next chunk
+            $data = $carry . $data;
+            $carry = '';
+            if (str_ends_with($data, "\r")) {
+                $carry = "\r";
+                $data = substr($data, 0, -1);
+            }
+            $data = str_replace("\r\n", "\n", $data);
+            if ($data !== '') {
+                $onChunk($data);
+            }
+        };
+        $write = static function (string $data) use ($ssh): void {
+            try {
+                $ssh->write($data, SSH2::CHANNEL_EXEC);
+            } catch (Throwable) {
+                // The command already ended
+            }
+        };
+
+        try {
+            while (true) {
+                $chunk = $ssh->read('', SSH2::READ_NEXT, SSH2::CHANNEL_EXEC);
+                if (is_string($chunk) && $chunk !== '') {
+                    $emit($chunk);
+                } elseif (!$ssh->isTimeout() || !$ssh->isPTYOpen()) {
+                    break; // the command finished and the channel closed
+                }
+
+                foreach (ExecSession::take($ctx['session'], $ctx['cursor']) as $msg) {
+                    match ($msg['action'] ?? '') {
+                        // Enter is sent as \r, like a real terminal (the server turns it into a newline)
+                        'send'   => $write((string) ($msg['text'] ?? '') . "\r"),
+                        'ctrl_c' => $write("\x03"),
+                        'ctrl_d' => $write("\x04"),
+                        'stop'   => $stopAt ??= (function () use ($write, &$ctx): float {
+                            $ctx['stopped'] = 'stop';
+                            $write("\x03");
+                            return microtime(true);
+                        })(),
+                        default  => null,
+                    };
+                }
+
+                $now = microtime(true);
+                if ($now - $lastBeat >= 5) {
+                    $lastBeat = $now;
+                    // Keeps the Cloudflare tunnel from closing a quiet connection, and tells us
+                    // when the browser has gone away
+                    if (!($ctx['heartbeat'])() && $stopAt === null) {
+                        $ctx['stopped'] = 'disconnected';
+                        $write("\x03");
+                        $stopAt = $now;
+                    }
+                }
+                // Ctrl+C was ignored: close the channel (the server hangs up the command)
+                if ($stopAt !== null && $now - $stopAt > 4) {
+                    break;
+                }
+            }
+        } finally {
+            if ($carry !== '') {
+                $onChunk("\n");
+            }
+            $exit = $ssh->getExitStatus();
+            $ssh->disablePTY(); // closes the channel if it is still open
+            $ssh->setTimeout($restoreTimeout);
+        }
+
+        return [
+            'exit'    => is_int($exit) ? $exit : ($ctx['stopped'] !== null ? 130 : 255),
+            'stopped' => $ctx['stopped'],
+        ];
+    }
+
+    /** Keeps only the last redraw of lines rewritten with \r (progress bars). */
+    public static function collapseCarriageReturns(string $text): string
+    {
+        $lines = explode("\n", str_replace("\r\n", "\n", $text));
+        foreach ($lines as $i => $line) {
+            $trimmed = rtrim($line, "\r");
+            $pos = strrpos($trimmed, "\r");
+            $lines[$i] = $pos === false ? $trimmed : substr($trimmed, $pos + 1);
+        }
+
+        return implode("\n", $lines);
     }
 
     /**
@@ -1555,6 +1716,50 @@ BASH;
     /**
      * @return array{0: \phpseclib3\Net\SSH2, 1: array<string, mixed>, 2: string}
      */
+    /**
+     * SFTP session for the file manager, plus the project's folder on the server as an
+     * absolute, symlink-resolved path. Uses the same credentials and host-key pinning as SSH.
+     *
+     * @return array{sftp: SFTP, project: array<string, mixed>, root: string, home: string}
+     */
+    public function openSftp(int $projectId): array
+    {
+        $bundle = $this->projects->getWithDecryptedCredentials($projectId);
+        $project = $bundle['project'];
+
+        $conn = $this->connect(
+            host: (string) $project['ssh_host'],
+            port: (int) $project['ssh_port'],
+            username: (string) $project['ssh_username'],
+            authType: (string) $project['ssh_auth_type'],
+            password: $bundle['password'],
+            privateKey: $bundle['private_key'],
+            passphrase: $bundle['passphrase'],
+            timeout: max(5, min(30, (int) ($project['ssh_timeout'] ?? 10))),
+            expectedFingerprint: (string) ($project['host_fingerprint'] ?? ''),
+            sftp: true
+        );
+        /** @var SFTP $sftp */
+        $sftp = $conn['ssh'];
+
+        $home = rtrim((string) ($sftp->pwd() ?: '/'), '/') ?: '/';
+        $remotePath = trim((string) $project['remote_path']);
+        $wanted = match (true) {
+            $remotePath === '' || $remotePath === '~' => $home,
+            str_starts_with($remotePath, '~/') => rtrim($home, '/') . '/' . substr($remotePath, 2),
+            str_starts_with($remotePath, '/') => $remotePath,
+            default => rtrim($home, '/') . '/' . $remotePath,
+        };
+        // phpseclib's realpath() only tidies the text; symlinks are resolved on the server
+        $root = RemoteFileManager::resolveOnServer($sftp, $wanted);
+        if ($root === null || !$sftp->is_dir($root)) {
+            $sftp->disconnect();
+            throw new RuntimeException("The project folder '{$remotePath}' does not exist on the server.");
+        }
+
+        return ['sftp' => $sftp, 'project' => $project, 'root' => $root, 'home' => $home];
+    }
+
     private function openLogSession(int $projectId): array
     {
         $bundle = $this->projects->getWithDecryptedCredentials($projectId);
