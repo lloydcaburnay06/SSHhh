@@ -9,6 +9,8 @@ use phpseclib3\Crypt\PublicKeyLoader;
 use phpseclib3\Net\SFTP;
 use phpseclib3\Net\SSH2;
 use App\Support\ExecSession;
+use App\Support\Ssh\Connection;
+use App\Support\Ssh\FileConnection;
 use App\Support\TerminalCleaner;
 use RuntimeException;
 use Throwable;
@@ -798,7 +800,7 @@ final class SshRunner
         bool $sftp = false
     ): array {
         // SFTP extends SSH2, so the host-key pinning and login below apply to file access too
-        $ssh = $sftp ? new SFTP($host, $port, $timeout) : new SSH2($host, $port, $timeout);
+        $ssh = $sftp ? new FileConnection($host, $port, $timeout) : new Connection($host, $port, $timeout);
 
         $hostKeyRaw = $ssh->getServerPublicHostKey();
         if ($hostKeyRaw === false) {
