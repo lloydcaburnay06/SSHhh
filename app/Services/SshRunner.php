@@ -9,6 +9,7 @@ use phpseclib3\Crypt\PublicKeyLoader;
 use phpseclib3\Net\SFTP;
 use phpseclib3\Net\SSH2;
 use App\Support\ExecSession;
+use App\Support\TerminalCleaner;
 use RuntimeException;
 use Throwable;
 
@@ -560,6 +561,16 @@ final class SshRunner
                     }
                 };
 
+                // Windows servers send screen-drawing codes and an empty screen; keep only the text
+                $cleaner = new TerminalCleaner;
+                $rawOnChunk = $onChunk;
+                $onChunk = static function (string $chunk) use ($cleaner, $rawOnChunk): void {
+                    $text = $cleaner->feed($chunk);
+                    if ($text !== '') {
+                        $rawOnChunk($text);
+                    }
+                };
+
                 $stoppedBy = null;
                 if ($this->interactive !== null) {
                     $run = $this->execInteractive($ssh, $wrappedCommand, $onChunk, (int) $project['command_timeout']);
@@ -573,6 +584,10 @@ final class SshRunner
                     $execResult = $ssh->exec($wrappedCommand, $onChunk);
                     $timedOut = $ssh->isTimeout();
                     $rawExit = $ssh->getExitStatus();
+                }
+                $tail = $cleaner->finish();
+                if ($tail !== '') {
+                    $rawOnChunk($tail);
                 }
 
                 $stepDurationMs = (int) round((hrtime(true) - $stepStart) / 1_000_000);
