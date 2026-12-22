@@ -1,4 +1,5 @@
 import { type Ref, useLayoutEffect, useRef } from 'react';
+import { collapseCarriageReturns, ConsoleInput } from '@/components/console-input';
 import { StatusBadge } from '@/components/event-item';
 import { ansiToHtml } from '@/lib/format';
 
@@ -12,6 +13,8 @@ export function LiveConsole({
     panelRef,
     onCopy,
     onClear,
+    sessionId = null,
+    running = false,
 }: {
     text: string | null;
     status: string | null;
@@ -19,6 +22,9 @@ export function LiveConsole({
     panelRef: Ref<HTMLDivElement>;
     onCopy: () => void;
     onClear: () => void;
+    /** Set while a command runs in a terminal and accepts replies. */
+    sessionId?: string | null;
+    running?: boolean;
 }) {
     const outRef = useRef<HTMLPreElement>(null);
 
@@ -57,8 +63,9 @@ export function LiveConsole({
                     className="terminal-output"
                     id="terminalOutput"
                     ref={outRef}
-                    dangerouslySetInnerHTML={{ __html: ansiToHtml(text ?? CONSOLE_READY_TEXT) }}
+                    dangerouslySetInnerHTML={{ __html: ansiToHtml(collapseCarriageReturns(text ?? CONSOLE_READY_TEXT)) }}
                 />
+                <ConsoleInput sessionId={sessionId} output={text ?? ''} running={running} />
             </div>
         </aside>
     );

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Services\ProjectRepository;
 use App\Services\SshRunner;
+use App\Support\ExecSession;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -49,26 +50,68 @@ class ExecutionController extends Controller
             ]);
         }
 
-        return response()->stream(function () use ($project, $mode, $commandId, $adhoc, $directory): void {
+        // From a browser console: the command gets a terminal and replies can be typed into it
+        $session = $request->boolean('interactive') ? ExecSession::start($project, (int) $request->user()->id) : null;
+
+        return response()->stream(function () use ($project, $mode, $commandId, $adhoc, $directory, $session): void {
             while (ob_get_level() > 0) {
                 @ob_end_flush();
             }
-            $this->runner->execute(
-                projectId: $project,
-                mode: $mode,
-                commandId: $commandId,
-                adhocCommand: $adhoc,
-                emit: static function (array $packet): void {
-                    echo json_encode($packet, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n";
-                    @flush();
-                },
-                customDirectory: $directory,
-            );
+            $write = static function (array $packet): void {
+                echo json_encode($packet, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n";
+                @flush();
+            };
+            if ($session !== null) {
+                $write(['type' => 'session', 'session_id' => $session]);
+            }
+            try {
+                $this->runner->execute(
+                    projectId: $project,
+                    mode: $mode,
+                    commandId: $commandId,
+                    adhocCommand: $adhoc,
+                    emit: $write,
+                    customDirectory: $directory,
+                    interactive: $session === null ? null : [
+                        'session' => $session,
+                        // A small packet every few seconds; false once the browser has gone away
+                        'heartbeat' => static function () use ($write): bool {
+                            $write(['type' => 'ping']);
+
+                            return connection_aborted() !== 1;
+                        },
+                    ],
+                );
+            } finally {
+                if ($session !== null) {
+                    ExecSession::finish($session);
+                }
+            }
         }, 200, [
             'Content-Type' => 'application/x-ndjson; charset=utf-8',
             'Cache-Control' => 'no-store, no-cache, must-revalidate',
             'X-Accel-Buffering' => 'no',
         ]);
+    }
+
+    /**
+     * Reply typed into the console of a running command (Enter is added), or Ctrl+C / Ctrl+D / Stop.
+     * Only the person who started the run can send to it. The text itself is never logged.
+     */
+    public function input(Request $request, string $session): JsonResponse
+    {
+        $data = $request->validate([
+            'action' => ['required', 'in:send,ctrl_c,ctrl_d,stop'],
+            'text' => ['nullable', 'string', 'max:4000'],
+        ]);
+
+        if (! ExecSession::ownedBy($session, (int) $request->user()->id)) {
+            return response()->json(['ok' => false, 'error' => 'This command has already finished.'], 410);
+        }
+
+        ExecSession::push($session, ['action' => $data['action'], 'text' => (string) ($data['text'] ?? '')]);
+
+        return response()->json(['ok' => true]);
     }
 
     public function testSsh(Request $request): JsonResponse

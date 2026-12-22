@@ -108,6 +108,23 @@ Feature tests use a separate MySQL database, `ssh_deployer_testing` (see `phpuni
 
 ---
 
+## Users, Roles & Workspaces
+
+SSHhh is multi-user, with roles from [spatie/laravel-permission](https://spatie.be/docs/laravel-permission):
+
+- **Super admin** (`super-admin`): manages user accounts under **Users**, and can open any user's workspace to inspect it or act in it. A banner shows whose workspace is open, and actions taken there are logged under the admin's name. SSHhh always keeps at least one active super admin.
+- **User** (`user`): works only in their own workspace.
+
+Every user has their own **workspace**: projects, shared SSH profiles, event logs, deploy notifications, error escalation and Gemini settings, push devices, alerts and log-checker history. Nobody else sees it except a super admin.
+
+**Signing in** takes an email and password, then a code from the user's own Google Authenticator; every account must link one. "Remember this device" skips both steps for 30 days. Five failed attempts lock the IP out for 15 minutes.
+
+**First run:** open SSHhh on the computer running it (`http://localhost/deployer/`) to create the super admin. On an install upgraded from the single-user version, the super admin takes over all existing projects and settings and keeps the Google Authenticator that was already linked.
+
+**New users:** the super admin creates them under **Users**. SSHhh shows a one-time temporary password to pass on; at first sign-in the user chooses their own password and links an authenticator. Admins can also reset a password or authenticator, disable an account, or delete it along with its whole workspace.
+
+---
+
 ## Environment Configuration (`.env`)
 
 | Variable | Default | Description |
@@ -202,6 +219,33 @@ With **Settings → 📟 Error Escalation → "Ask me before sending new errors 
 Runs are also written to `storage/log_watch.log`. That file is the only record when the checker can't start, for example when XAMPP's MySQL is stopped. History is kept for 7 days.
 
 ---
+
+## Answering Prompts in the Console
+
+Commands started from the **Live SSH Console** (Run, Deploy Now, Run Once) and from the dashboard's **Execute Remote Command** window run in a terminal on the server, like a PuTTY session, so you can answer questions such as `Import the legacy data now? (yes/no)`:
+
+- When a command waits, the reply bar under the output turns amber. Type and press **Enter**, or use the **yes** / **no** / **↵ Enter** (accept the default) buttons. **Ctrl+C** interrupts; **■ Stop** ends the run.
+- Password questions switch the box to hidden typing (toggle with 👁). What you type is never written to the event log; normal replies appear in the output because the terminal echoes them, like over SSH.
+- A command waiting for you is **not** cut off by the project's command time limit. It stays open until it finishes, you press Stop, or you leave the page / close the window (you're asked first). Leaving stops it within a few seconds, like closing a terminal window.
+- Deployments from Git webhooks, scheduled checks and the dashboard's "Deploy" button still run without a terminal and keep the time limit.
+- Pagers are turned off (`PAGER=cat`), so `git log` and similar don't wait for a keypress.
+
+## File Manager (SFTP)
+
+Open a project and click **📁 Files** to browse and change files in the project folder on its server, using the project's saved SSH login (same host-key check as deployments).
+
+- **Browse, view, download** — folders first; sort by name, size or date; filter the current folder. The last folder, filter and sort are remembered until you clear them or close the tab. Files of any size can be downloaded.
+- **Edit and save** — text files up to 2 MB open in the editor (Ctrl+S saves, line endings are kept). Binary files can only be downloaded.
+- **Upload, new file/folder** — up to 20 files of 50 MB each per upload (button or drag and drop; PHP's `upload_max_filesize`/`post_max_size` must allow it). Replacing existing files asks first.
+- **Rename and delete** — deleting a folder (with everything in it) requires typing its name.
+
+Safety:
+
+- Everything is limited to the project's `remote_path`. `..` can't leave it, and symlinks are resolved on the server, so a link pointing outside the project can't be opened, edited or followed.
+- Before a file is overwritten (save or upload) or deleted, a copy goes to `~/.sshhh-backups/<project id>/<path>.<timestamp>` on the server — outside the web root, readable only by the SSH user, newest 20 copies per file, files up to 20 MB. Deleted folders are **not** backed up.
+- If the file changed on the server after you opened it, saving is refused so nobody's edit is overwritten; your version is copied to the clipboard.
+- Every change (who, what file, backup location — never the file contents) is recorded in the project's event log under **Audit**.
+- Any signed-in user can use it on the projects in their own workspace.
 
 ## Web Server Security Notes
 

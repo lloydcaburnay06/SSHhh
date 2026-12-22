@@ -1,6 +1,7 @@
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useState } from 'react';
 import type { Project, SshProfile } from '@/types';
 import EnvModal from './env-modal';
+import FileManagerModal from './file-manager-modal';
 import ProjectModal from './project-modal';
 import ReleasesModal from './releases-modal';
 import RemoteLogsModal from './remote-logs-modal';
@@ -57,6 +58,7 @@ interface ModalsApi {
     openDuplicateModal: (source: Project, onSaved?: ProjectModalState['onSaved']) => void;
     openServerPulseModal: (project: Project) => void;
     openRemoteEnvModal: (project: Project) => void;
+    openFileManagerModal: (project: Project) => void;
     openReleasesModal: (project: Project, onDone?: ReleasesModalState['onDone']) => void;
     openRemoteLogsModal: (project: Project, preferredFile?: string | null) => void;
     openSettingsModal: (tab?: SettingsTab) => void;
@@ -81,6 +83,7 @@ export function ModalsProvider({ children }: { children: ReactNode }) {
     const [projectModal, setProjectModal] = useState<ProjectModalState | null>(null);
     const [pulse, setPulse] = useState<ProjectRefState | null>(null);
     const [env, setEnv] = useState<ProjectRefState | null>(null);
+    const [files, setFiles] = useState<ProjectRefState | null>(null);
     const [releases, setReleases] = useState<ReleasesModalState | null>(null);
     const [logs, setLogs] = useState<RemoteLogsModalState | null>(null);
     const [settings, setSettings] = useState<SettingsModalState | null>(null);
@@ -97,6 +100,7 @@ export function ModalsProvider({ children }: { children: ReactNode }) {
             openDuplicateModal: (source, onSaved) => setProjectModal({ project: source, onSaved, mode: 'duplicate' }),
             openServerPulseModal: (project) => setPulse({ project }),
             openRemoteEnvModal: (project) => setEnv({ project }),
+            openFileManagerModal: (project) => setFiles({ project }),
             openReleasesModal: (project, onDone) => setReleases({ project, onDone }),
             openRemoteLogsModal: (project, preferredFile = null) => setLogs({ project, preferredFile }),
             openSettingsModal: (tab = 'profiles') => setSettings({ tab }),
@@ -114,6 +118,7 @@ export function ModalsProvider({ children }: { children: ReactNode }) {
             {projectModal && <ProjectModal state={projectModal} onClose={() => setProjectModal(null)} />}
             {pulse && <ServerPulseModal state={pulse} onClose={() => setPulse(null)} />}
             {env && <EnvModal state={env} onClose={() => setEnv(null)} />}
+            {files && <FileManagerModal state={files} onClose={() => setFiles(null)} />}
             {releases && <ReleasesModal state={releases} onClose={() => setReleases(null)} />}
             {logs && <RemoteLogsModal state={logs} onClose={() => setLogs(null)} />}
             {settings && <SettingsModal state={settings} onClose={() => setSettings(null)} />}

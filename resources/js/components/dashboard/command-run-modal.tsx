@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { collapseCarriageReturns, ConsoleInput } from '@/components/console-input';
 import { StatusBadge } from '@/components/event-item';
 import { useConfirm, useToast } from '@/components/feedback';
 import { ModalShell } from '@/components/modal-shell';
@@ -93,6 +94,10 @@ export function CommandRunModal({
     const [terminalVisible, setTerminalVisible] = useState(false);
     const [output, setOutput] = useState('Ready to execute.');
     const rawOutput = useRef('');
+    // Interactive run: replies can be typed while sessionId is set
+    const [sessionId, setSessionId] = useState<string | null>(null);
+    const sessionRef = useRef<string | null>(null);
+    const streamAbort = useRef<AbortController | null>(null);
     const [termStatus, setTermStatus] = useState<string | null>(null);
     const [timer, setTimer] = useState('');
     const timerInterval = useRef<number | null>(null);
@@ -144,19 +149,28 @@ export function CommandRunModal({
     const runningRef = useRef(running);
     runningRef.current = running;
 
-    const requestClose = useCallback(() => {
+    const requestClose = useCallback(async () => {
         if (runningRef.current) {
-            if (
-                !window.confirm(
-                    'Command is currently running on the server. Close console window? (The background task will continue on the remote host).',
-                )
-            ) {
-                return;
-            }
+            const ok = await confirm({
+                title: 'Stop the running command?',
+                message: 'The command is still running. Closing this window <strong>stops it</strong>, like closing a terminal window.',
+                confirmText: 'Stop & close',
+                confirmClass: 'btn-danger',
+                cancelText: 'Keep it open',
+                icon: '⚠️',
+                iconVariant: 'warning',
+                focusCancel: true,
+            });
+            if (!ok) return;
+            if (sessionRef.current) await api.sendConsoleInput(sessionRef.current, 'stop').catch(() => undefined);
+            streamAbort.current?.abort();
         }
         stopTimer();
         onClose();
-    }, [onClose]);
+    }, [onClose, confirm]);
+
+    // Leaving the page while a command runs: the stream closes and the server stops it
+    useEffect(() => () => streamAbort.current?.abort(), []);
 
     const loadRemoteDirs = async (path: string, proj: Project | null = project) => {
         if (!proj) {
@@ -303,11 +317,17 @@ export function CommandRunModal({
         }, 100);
 
         try {
+            const ctrl = new AbortController();
+            streamAbort.current = ctrl;
             const finalPacket = await api.streamExecute(
                 proj.id,
-                { mode: 'adhoc_command', adhoc_command: rawCmd, custom_directory: targetDir },
+                { mode: 'adhoc_command', adhoc_command: rawCmd, custom_directory: targetDir, interactive: true },
                 (pkt) => {
                     switch (pkt.type) {
+                        case 'session':
+                            sessionRef.current = String(pkt.session_id);
+                            setSessionId(sessionRef.current);
+                            break;
                         case 'init':
                         case 'connected':
                         case 'aborted':
@@ -328,6 +348,7 @@ export function CommandRunModal({
                             break;
                     }
                 },
+                ctrl.signal,
             );
 
             stopTimer();
@@ -343,11 +364,15 @@ export function CommandRunModal({
                 setTermStatus('info');
             }
         } catch (err) {
+            if ((err as Error).name === 'AbortError') return; // window closed
             stopTimer();
             appendOutput('\n[ERROR] ' + (err as Error).message + '\n');
             setTermStatus('failed');
             toast('Execution error: ' + (err as Error).message, 'error');
         } finally {
+            sessionRef.current = null;
+            setSessionId(null);
+            streamAbort.current = null;
             setRunning(false);
             onFinished();
         }
@@ -541,8 +566,9 @@ export function CommandRunModal({
                         ref={outputRef}
                         className="terminal-output exec-terminal-output"
                         id="execModalOutput"
-                        dangerouslySetInnerHTML={{ __html: ansiToHtml(output) }}
+                        dangerouslySetInnerHTML={{ __html: ansiToHtml(collapseCarriageReturns(output)) }}
                     />
+                    <ConsoleInput sessionId={sessionId} output={output} running={running} />
                 </div>
             </div>
 

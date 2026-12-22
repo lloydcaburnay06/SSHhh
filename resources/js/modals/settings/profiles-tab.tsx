@@ -220,7 +220,7 @@ export function ProfilesTab({ active, loadToken }: { active: boolean; loadToken:
                                 className="form-control"
                                 id="prof_ssh_host"
                                 required
-                                placeholder="145.79.25.231"
+                                placeholder="e.g. 203.0.113.10 or app.example.com"
                                 value={form.ssh_host}
                                 onChange={(e) => set('ssh_host', e.target.value)}
                             />
@@ -245,7 +245,7 @@ export function ProfilesTab({ active, loadToken }: { active: boolean; loadToken:
                                 className="form-control"
                                 id="prof_ssh_username"
                                 required
-                                placeholder="u812193548"
+                                placeholder="e.g. deploy"
                                 value={form.ssh_username}
                                 onChange={(e) => set('ssh_username', e.target.value)}
                             />

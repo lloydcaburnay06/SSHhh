@@ -39,6 +39,32 @@ export function cloneCmd(c: Partial<ProjectCommand> & Record<string, unknown>): 
     };
 }
 
+/**
+ * Applies the server's copy of the commands without rebuilding the cards on screen: each
+ * command keeps its card (uid) and, when nothing in it changed, the very same object, so
+ * React leaves it alone. New cards are made only for commands that are really new.
+ */
+export function mergeCommands(current: EditableCommand[], incoming: Array<Partial<ProjectCommand> & Record<string, unknown>>): EditableCommand[] {
+    const used = new Set<number>();
+    let changed = incoming.length !== current.length;
+    const next = incoming.map((raw, i) => {
+        const fresh = cloneCmd(raw);
+        // Same saved command, or (just saved for the first time) the unsaved card in that position
+        let prev = current.find((c) => c.id !== null && c.id === fresh.id && !used.has(c.uid));
+        if (!prev && current[i] && !used.has(current[i].uid) && (current[i].id === null || current[i].id === fresh.id)) prev = current[i];
+        if (!prev) {
+            changed = true;
+            return fresh;
+        }
+        used.add(prev.uid);
+        const merged = { ...fresh, uid: prev.uid };
+        const same = (Object.keys(merged) as (keyof EditableCommand)[]).every((k) => merged[k] === prev![k]);
+        if (!same || current[i] !== prev) changed = true;
+        return same ? prev : merged;
+    });
+    return changed ? next : current;
+}
+
 /** Command payload for save_commands / execute (drops the client-only uid). */
 export function toPayload(commands: EditableCommand[]): Record<string, unknown>[] {
     return commands.map(({ uid: _uid, ...rest }) => rest);
